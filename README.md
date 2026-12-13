@@ -31,3 +31,6 @@ Example:
 ```bash
 .venv/bin/python transcribe.py ~/Videos/Course -o ~/Documents/Transcripts --ext mp4,m4a
 ```
+
+## License
+[MIT](LICENSE)
