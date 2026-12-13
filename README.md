@@ -1,5 +1,7 @@
 # transcribe
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/narck)
+
 Batch-transcribes videos (or audio) in a folder with [OpenAI Whisper](https://github.com/openai/whisper), running on the CPU. Made for transcribing course recordings in English.
 
 ## Requirements
