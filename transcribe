@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -eu
+dir=$(dirname "$(readlink -f "$0")")
+exec "$dir/.venv/bin/python" "$dir/transcribe.py" "$@"
