@@ -6,6 +6,10 @@
 
 Batch-transcribes videos (or audio) in a folder with [OpenAI Whisper](https://github.com/openai/whisper), running on the CPU. Made for transcribing course recordings in English.
 
+## Screenshots
+
+![Whisper processes garden.wav on the CPU and saves garden_transcript.txt with zero failed files](screenshots/wav-batch.png)
+
 ## Requirements
 - Python 3
 - `ffmpeg`
