@@ -45,9 +45,11 @@ class FakeAudio:
         return 2 * tr.RATE
 
 
-def fake_pieces(path):
+def fake_pieces(path, problems):
     if 'broken' in path:
         raise RuntimeError('bad file')
+    if 'half' in path:
+        problems.append('File ended prematurely')
     yield FakeAudio(os.path.basename(path))
 
 
@@ -74,7 +76,7 @@ class FindTests(Base):
         (out / 'week1' / 'b_transcript.txt').write_text('done')
         (out / 'a_transcript.txt').write_text('')  # empty: do again
         with contextlib.redirect_stdout(io.StringIO()):
-            tasks, skipped = tr.find_tasks(str(self.root), str(out), {'mp4', 'mp3'})
+            tasks, skipped = tr.find_tasks(str(self.root), str(out), ['mp4', 'mp3'])
         self.assertEqual(skipped, 1)
         self.assertEqual([t[1] for t in tasks], ['a.mp4', os.path.join('week1', 'c.MP3')])  # extension case ignored
         self.assertEqual(tasks[1][2], os.path.join(str(out), 'week1', 'c_transcript.txt'))
@@ -84,8 +86,25 @@ class FindTests(Base):
         out.mkdir()
         (out / 'stray.mp4').write_bytes(b'x')
         with contextlib.redirect_stdout(io.StringIO()):
-            tasks, _ = tr.find_tasks(str(self.root), str(out), {'mp4'})
+            tasks, _ = tr.find_tasks(str(self.root), str(out), ['mp4'])
         self.assertNotIn('stray.mp4', [os.path.basename(t[0]) for t in tasks])
+
+
+    def test_output_in_or_above_the_input(self):
+        for out in (self.root, self.root.parent):
+            with contextlib.redirect_stdout(io.StringIO()):
+                tasks, _ = tr.find_tasks(str(self.root), str(out), ['mp4'])
+            self.assertEqual([t[1] for t in tasks], ['a.mp4', os.path.join('week1', 'b.mp4')])
+
+    def test_same_name_twice(self):
+        for f in ('a.mp3', 'a.MP4'):
+            (self.root / f).write_bytes(b'x')
+        def outs(exts):
+            with contextlib.redirect_stdout(io.StringIO()):
+                tasks, _ = tr.find_tasks(str(self.root), str(self.root / 'out'), exts)
+            return {t[1]: os.path.basename(t[2]) for t in tasks if os.sep not in t[1]}
+        self.assertEqual(outs(['mp4', 'mp3']), {'a.MP4': 'a_transcript.txt', 'a.mp4': 'a.mp4_transcript.txt', 'a.mp3': 'a.mp3_transcript.txt'})
+        self.assertEqual(outs(['mp3']), {'a.mp3': 'a_transcript.txt'})
 
 
 @unittest.skipUnless(HAVE_AUDIO, 'needs numpy and ffmpeg')
@@ -100,7 +119,7 @@ class PieceTests(unittest.TestCase):
         import numpy as np
         path = self.make('-f', 'lavfi', '-i', 'aevalsrc=0.5*sin(2*PI*440*t)*gte(mod(t\\,20)\\,1):s=16000:d=150')
         with mock.patch.object(tr, 'PIECE', 60):
-            got = list(tr.pieces(path))
+            got = list(tr.pieces(path, []))
         self.assertEqual(len(got), 4)          # cut at 40, 80 and 120 s, the last gap in each minute
         self.assertAlmostEqual(sum(map(len, got)) / tr.RATE, 150, delta=0.2)     # nothing lost
         for piece in got:
@@ -112,12 +131,36 @@ class PieceTests(unittest.TestCase):
         bad = os.path.join(tempfile.mkdtemp(), 'bad.mp4')
         Path(bad).write_text('junk')
         with self.assertRaises(RuntimeError):
-            list(tr.pieces(bad))
+            list(tr.pieces(bad, []))
         with self.assertRaisesRegex(RuntimeError, 'no sound'):
-            list(tr.pieces(self.make('-f', 'lavfi', '-i', 'color=black:s=64x64:d=1')))
+            list(tr.pieces(self.make('-f', 'lavfi', '-i', 'color=black:s=64x64:d=1'), []))
+
+
+    def test_half_a_file_is_reported(self):
+        path = self.make('-f', 'lavfi', '-i', 'sine=440:d=60', '-movflags', '+faststart')
+        problems = []
+        list(tr.pieces(path, problems))
+        self.assertEqual(problems, [])
+        data = Path(path).read_bytes()
+        Path(path).write_bytes(data[:len(data) // 2])
+        self.assertTrue(list(tr.pieces(path, problems)))        # what is there can be used
+        self.assertEqual(len(problems), 1)
 
 
 class MainTests(Base):
+    def test_incomplete_files_are_listed_at_the_end(self):
+        (self.root / 'half.mp4').write_bytes(b'x')
+        code, _, out = self.main()
+        self.assertEqual(code, 0)
+        self.assertIn('half.mp4', out.split('These files are damaged or incomplete')[1])
+        self.assertNotIn('a.mp4', out.split('These files are damaged or incomplete')[1])
+
+    def test_stop_while_saving_leaves_nothing(self):
+        path = self.root / 'x' / 'a_transcript.txt'
+        with mock.patch.object(os, 'replace', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            tr.save(str(path), 'half')
+        self.assertEqual(os.listdir(path.parent), [])
+
     def test_transcribes_mirroring_folders_then_skips(self):
         code, model, _ = self.main('--ext', 'mp4,mp3')
         self.assertEqual(code, 0)

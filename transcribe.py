@@ -3,7 +3,8 @@
 
 Finds media files in INPUT and all its subfolders, transcribes them, and writes
 OUTPUT/<same subfolders>/<name>_transcript.txt. Files that already have a
-non-empty transcript are skipped, so it can be stopped and re-run.
+non-empty transcript are skipped, so it can be stopped and re-run. When a folder
+has intro.mp4 and intro.mp3, the second one becomes intro.mp3_transcript.txt.
 
 Examples:
     transcribe.py                        # videos under ".", into ./Transcripts
@@ -26,18 +27,26 @@ def is_inside(path, folder):
 
 
 def find_tasks(input_folder, output_folder, exts):
-    """Return (tasks, skipped). Each task is (media_path, display_path, output_text_path)."""
+    """Return (tasks, skipped). Each task is (media_path, display_path, output_text_path).
+
+    exts is in order of importance: of two files with the same name, the first type gets the plain transcript name.
+    """
     tasks, skipped = [], 0
+    apart = not is_inside(input_folder, output_folder)  # else the transcripts go between or above the videos
     for root, dirs, files in os.walk(input_folder):
-        if is_inside(root, output_folder):  # don't scan the transcripts folder itself
+        if apart and is_inside(root, output_folder):  # don't scan the transcripts folder itself
             dirs[:] = []
             continue
         dirs.sort()
         rel_dir = os.path.relpath(root, input_folder)
-        for filename in sorted(files):
-            if os.path.splitext(filename)[1].lower().lstrip(".") not in exts:
-                continue
+        kind = lambda f: os.path.splitext(f)[1].lower().lstrip(".")
+        media = sorted(f for f in files if kind(f) in exts)
+        names = {}  # file -> name of its transcript
+        for filename in sorted(media, key=lambda f: exts.index(kind(f))):
             name = os.path.splitext(filename)[0]
+            names[filename] = filename if name in names.values() else name
+        for filename in media:
+            name = names[filename]
             out = os.path.normpath(os.path.join(output_folder, rel_dir, f"{name}_transcript.txt"))
             display = os.path.normpath(os.path.join(rel_dir, filename))
             if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -59,10 +68,11 @@ def quiet_cut(audio):
     return len(audio) - 30 * RATE + (int(four.argmin()) + 2) * step
 
 
-def pieces(path):
+def pieces(path, problems):
     """Decode any audio or video file with ffmpeg, in mono 16 kHz pieces of about 10 minutes.
 
     faster-whisper prepares whatever it gets in one go: a 3-hour lecture as one piece took 10 GB of memory.
+    What ffmpeg says about a file it could read only in part (a download that stopped halfway) goes into problems.
     """
     import numpy as np
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "-"]
@@ -81,12 +91,14 @@ def pieces(path):
                 cut = quiet_cut(audio)
                 yield audio[:cut]
                 left = audio[cut:]
-            if proc.wait():
-                errors.seek(0)
-                why = errors.read().decode(errors="replace").strip().splitlines()
+            code = proc.wait()
+            errors.seek(0)
+            why = errors.read().decode(errors="replace").strip().splitlines()
+            if code:
                 if any("matches no streams" in line for line in why):
                     raise RuntimeError("this file has no sound")
                 raise RuntimeError(why[-1] if why else "ffmpeg could not read this file")
+            problems.extend(why[:1])
             if len(audio):
                 yield audio
         finally:
@@ -95,9 +107,9 @@ def pieces(path):
             proc.stdout.close()
 
 
-def transcribe(model, path):
+def transcribe(model, path, problems):
     text, done, live = [], 0, sys.stdout.isatty()
-    for audio in pieces(path):
+    for audio in pieces(path, problems):
         # beam_size=1 gives the same accuracy as openai-whisper's default and is the fastest
         segments, _ = model.transcribe(audio, beam_size=1)
         for s in segments:  # the work happens here, one sentence or so at a time
@@ -108,6 +120,20 @@ def transcribe(model, path):
     if live:
         print("\r" + " " * 20 + "\r", end="")
     return " ".join(t for t in text if t)
+
+
+def save(path, text):
+    """All or nothing: half a transcript would be skipped as done in the next run."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    part = path + ".part"
+    try:
+        with open(part, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(part, path)
+    except BaseException:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
 
 
 def main(argv=None):
@@ -124,7 +150,7 @@ def main(argv=None):
         print(f"Error: the input folder '{args.input}' does not exist.", file=sys.stderr)
         return 2
     output = args.output or os.path.join(args.input, "Transcripts")
-    exts = {e.strip().lower().lstrip(".") for e in args.ext.split(",") if e.strip()}
+    exts = list(dict.fromkeys(e.strip().lower().lstrip(".") for e in args.ext.split(",") if e.strip()))
 
     tasks, skipped = find_tasks(args.input, output, exts)
     if not tasks:
@@ -138,21 +164,27 @@ def main(argv=None):
     print("Model loaded successfully!\n" + "=" * 50)
     print(f"Found {len(tasks)} new file(s) to process ({skipped} skipped).\n" + "=" * 50)
 
-    failed = 0
+    failed, incomplete = 0, []
     for media, display, out in tasks:
-        os.makedirs(os.path.dirname(out), exist_ok=True)
         print(f"🔄 Transcribing: {display}...")
         try:
-            text = transcribe(model, media)
-            with open(out, "w", encoding="utf-8") as f:
-                f.write(text)
-            print(f"  ✅ Saved to: {out}")
+            problems = []
+            text = transcribe(model, media, problems)
+            save(out, text)
+            print(f"  ✅ Saved to: {out}" + ("" if text else "  (no speech found)"))
+            if problems:
+                incomplete.append((display, out))
+                print(f"  ⚠️  Part of this file is damaged or missing, so words may be missing too (ffmpeg: {problems[0]})")
         except Exception as e:
             failed += 1
             print(f"  ❌ Error transcribing {display}: {e}")
         print("-" * 50)
 
     print(f"🎉 Done! {len(tasks) - failed} transcribed, {failed} failed.")
+    if incomplete:
+        print("\n⚠️  These files are damaged or incomplete. Get them again, delete the transcript and run this once more:")
+        for display, out in incomplete:
+            print(f"  {display}  ->  {out}")
     return 1 if failed else 0
 
 

@@ -31,7 +31,7 @@ That is about 400 MB; PyTorch is not needed. The model (~140 MB for `base.en`) d
 - `--ext`: file types (default `mp4`; e.g. `mp4,mp3,m4a`)
 - `--threads`: processor threads to use (default 4)
 
-Each file becomes `<name>_transcript.txt`. Files that already have a transcript are skipped, so you can stop and re-run it. It exits with code 1 if any file failed.
+Each file becomes `<name>_transcript.txt`. Files that already have a transcript are skipped, so you can stop and re-run it. If a folder has `intro.mp4` and `intro.mp3`, the type named first in `--ext` gets `intro_transcript.txt` and the other one `intro.mp3_transcript.txt`. Damaged or half-downloaded files are transcribed as far as they go and listed at the end. It exits with code 1 if any file failed.
 
 Long recordings are worked on in 10-minute pieces, so memory use stays around 1 GB however long they are.
 
