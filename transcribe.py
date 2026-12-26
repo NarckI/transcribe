@@ -12,7 +12,12 @@ Examples:
 """
 import argparse
 import os
+import subprocess
 import sys
+import tempfile
+
+RATE = 16000  # samples a second, what Whisper listens to
+PIECE = 600   # seconds of sound to work on at a time
 
 
 def is_inside(path, folder):
@@ -43,6 +48,68 @@ def find_tasks(input_folder, output_folder, exts):
     return tasks, skipped
 
 
+def quiet_cut(audio):
+    """Where to end a piece: the middle of the quietest 0.4 s in its last 30 s, so no word is cut in half."""
+    import numpy as np
+    step = RATE // 10
+    tail = audio[-30 * RATE:]
+    tail = tail[:len(tail) // step * step]
+    loud = (tail.reshape(-1, step) ** 2).mean(axis=1)
+    four = np.convolve(loud, np.ones(4), "valid")
+    return len(audio) - 30 * RATE + (int(four.argmin()) + 2) * step
+
+
+def pieces(path):
+    """Decode any audio or video file with ffmpeg, in mono 16 kHz pieces of about 10 minutes.
+
+    faster-whisper prepares whatever it gets in one go: a 3-hour lecture as one piece took 10 GB of memory.
+    """
+    import numpy as np
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "-"]
+    with tempfile.TemporaryFile() as errors:
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors)
+        except FileNotFoundError:
+            raise RuntimeError("ffmpeg is not installed") from None
+        try:
+            left = np.zeros(0, np.float32)
+            while True:
+                raw = proc.stdout.read(2 * (PIECE * RATE - len(left)))
+                audio = np.concatenate([left, np.frombuffer(raw[:len(raw) // 2 * 2], np.int16).astype(np.float32) / 32768.0])
+                if len(audio) < PIECE * RATE:  # the end
+                    break
+                cut = quiet_cut(audio)
+                yield audio[:cut]
+                left = audio[cut:]
+            if proc.wait():
+                errors.seek(0)
+                why = errors.read().decode(errors="replace").strip().splitlines()
+                if any("matches no streams" in line for line in why):
+                    raise RuntimeError("this file has no sound")
+                raise RuntimeError(why[-1] if why else "ffmpeg could not read this file")
+            if len(audio):
+                yield audio
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+
+def transcribe(model, path):
+    text, done, live = [], 0, sys.stdout.isatty()
+    for audio in pieces(path):
+        # beam_size=1 gives the same accuracy as openai-whisper's default and is the fastest
+        segments, _ = model.transcribe(audio, beam_size=1)
+        for s in segments:  # the work happens here, one sentence or so at a time
+            text.append(s.text.strip())
+            if live:
+                print(f"\r  {int(done + s.end) // 60} min done", end="", flush=True)
+        done += len(audio) / RATE
+    if live:
+        print("\r" + " " * 20 + "\r", end="")
+    return " ".join(t for t in text if t)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Batch-transcribe videos/audio with Whisper (CPU).")
     p.add_argument("input", nargs="?", default=".", help="folder to search, including subfolders (default: .)")
@@ -50,6 +117,7 @@ def main(argv=None):
     p.add_argument("-m", "--model", default="base.en",
                    help="Whisper model (default: base.en, English only; use base for other languages)")
     p.add_argument("--ext", default="mp4", help="comma-separated file types (default: mp4)")
+    p.add_argument("--threads", type=int, default=4, help="processor threads to use (default: 4)")
     args = p.parse_args(argv)
 
     if not os.path.isdir(args.input):
@@ -63,10 +131,10 @@ def main(argv=None):
         print(f"\nNothing to do. {skipped} file(s) already transcribed, no new files found.")
         return 0
 
-    import whisper  # slow import: only when there is work to do
+    from faster_whisper import WhisperModel  # slow import: only when there is work to do
 
     print(f"\nLoading Whisper model {args.model} (this takes a moment on first run)...")
-    model = whisper.load_model(args.model)
+    model = WhisperModel(args.model, device="cpu", compute_type="int8", cpu_threads=args.threads)
     print("Model loaded successfully!\n" + "=" * 50)
     print(f"Found {len(tasks)} new file(s) to process ({skipped} skipped).\n" + "=" * 50)
 
@@ -75,7 +143,7 @@ def main(argv=None):
         os.makedirs(os.path.dirname(out), exist_ok=True)
         print(f"🔄 Transcribing: {display}...")
         try:
-            text = model.transcribe(media)["text"].strip()
+            text = transcribe(model, media)
             with open(out, "w", encoding="utf-8") as f:
                 f.write(text)
             print(f"  ✅ Saved to: {out}")

@@ -4,6 +4,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -22,17 +24,31 @@ def load(name):
 
 
 tr = load('transcribe.py')
+HAVE_AUDIO = bool(importlib.util.find_spec('numpy') and shutil.which('ffmpeg'))
 
 
 class FakeModel:
     def __init__(self):
         self.seen = []
 
-    def transcribe(self, path):
-        self.seen.append(os.path.basename(path))
-        if 'broken' in path:
-            raise RuntimeError('bad file')
-        return {'text': '  hello from %s  ' % os.path.basename(path)}
+    def transcribe(self, audio, **options):
+        """Gets samples, not a path (fake_pieces below passes the file name through); answers in segments."""
+        self.seen.append(audio.name)
+        return iter([types.SimpleNamespace(text='  hello from', end=1), types.SimpleNamespace(text=' %s  ' % audio.name, end=2)]), None
+
+
+class FakeAudio:
+    def __init__(self, name):
+        self.name = name
+
+    def __len__(self):
+        return 2 * tr.RATE
+
+
+def fake_pieces(path):
+    if 'broken' in path:
+        raise RuntimeError('bad file')
+    yield FakeAudio(os.path.basename(path))
 
 
 class Base(unittest.TestCase):
@@ -44,9 +60,9 @@ class Base(unittest.TestCase):
 
     def main(self, *args):
         model = FakeModel()
-        fake = types.SimpleNamespace(load_model=lambda name: model)
+        fake = types.SimpleNamespace(WhisperModel=lambda name, **options: model)
         out = io.StringIO()
-        with mock.patch.dict(sys.modules, {'whisper': fake}), contextlib.redirect_stdout(out):
+        with mock.patch.dict(sys.modules, {'faster_whisper': fake}), mock.patch.object(tr, 'pieces', fake_pieces), contextlib.redirect_stdout(out):
             code = tr.main([str(self.root), *args])
         return code, model, out.getvalue()
 
@@ -70,6 +86,35 @@ class FindTests(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             tasks, _ = tr.find_tasks(str(self.root), str(out), {'mp4'})
         self.assertNotIn('stray.mp4', [os.path.basename(t[0]) for t in tasks])
+
+
+@unittest.skipUnless(HAVE_AUDIO, 'needs numpy and ffmpeg')
+class PieceTests(unittest.TestCase):
+    """Real ffmpeg on made-up sound: a beep with a silent moment every 20 seconds."""
+    def make(self, *args):
+        path = os.path.join(tempfile.mkdtemp(), 'x.mp4')
+        subprocess.run(['ffmpeg', '-v', 'error', *args, path], check=True)
+        return path
+
+    def test_long_file_comes_in_pieces_cut_at_silence(self):
+        import numpy as np
+        path = self.make('-f', 'lavfi', '-i', 'aevalsrc=0.5*sin(2*PI*440*t)*gte(mod(t\\,20)\\,1):s=16000:d=150')
+        with mock.patch.object(tr, 'PIECE', 60):
+            got = list(tr.pieces(path))
+        self.assertEqual(len(got), 4)          # cut at 40, 80 and 120 s, the last gap in each minute
+        self.assertAlmostEqual(sum(map(len, got)) / tr.RATE, 150, delta=0.2)     # nothing lost
+        for piece in got:
+            self.assertLessEqual(len(piece), 60 * tr.RATE)
+        for a, b in zip(got, got[1:]):
+            self.assertLess(np.abs(np.concatenate([a[-1600:], b[:1600]])).max(), 0.01)
+
+    def test_unreadable_files(self):
+        bad = os.path.join(tempfile.mkdtemp(), 'bad.mp4')
+        Path(bad).write_text('junk')
+        with self.assertRaises(RuntimeError):
+            list(tr.pieces(bad))
+        with self.assertRaisesRegex(RuntimeError, 'no sound'):
+            list(tr.pieces(self.make('-f', 'lavfi', '-i', 'color=black:s=64x64:d=1')))
 
 
 class MainTests(Base):
