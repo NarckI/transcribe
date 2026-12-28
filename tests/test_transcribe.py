@@ -298,6 +298,15 @@ class BatchTests(unittest.TestCase):
         self.assertFalse((self.out / 'truncated_transcript.txt').exists())
         self.assertFalse((self.out / 'broken_transcript.txt').exists())
 
+    @unittest.skipUnless(hasattr(os, 'fchmod'), 'needs file permissions')
+    def test_transcripts_get_the_usual_permissions(self):
+        self.sound('a.wav')
+        old = os.umask(0o027)
+        self.addCleanup(os.umask, old)
+        code, log = self.batch()
+        self.assertEqual(code, 0, log)
+        self.assertEqual((self.out / 'a_transcript.txt').stat().st_mode & 0o777, 0o640)
+
     def test_save_does_not_follow_an_existing_part_symlink(self):
         src = self.sound('a.wav')
         original = src.read_bytes()

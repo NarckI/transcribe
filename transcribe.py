@@ -183,6 +183,10 @@ def save(path, text, source=None):
     try:
         with part as f:
             f.write(text)
+            if hasattr(os, "fchmod"):  # temporary files are private; a transcript gets the usual permissions
+                mask = os.umask(0)
+                os.umask(mask)
+                os.fchmod(f.fileno(), 0o666 & ~mask)
             if source and hasattr(os, "setxattr"):
                 try:
                     os.setxattr(f.fileno(), SOURCE, os.fsencode(source))
