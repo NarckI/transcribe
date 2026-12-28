@@ -31,7 +31,13 @@ That is about 400 MB; PyTorch is not needed. The model (~140 MB for `base.en`) d
 - `--ext`: file types (default `mp4`; e.g. `mp4,mp3,m4a`)
 - `--threads`: processor threads to use (default 4)
 
-Each file becomes `<name>_transcript.txt`. Files that already have a transcript are skipped, so you can stop and re-run it. If a folder has `intro.mp4` and `intro.mp3`, the type named first in `--ext` gets `intro_transcript.txt` and the other one `intro.mp3_transcript.txt`. Damaged or half-downloaded files are transcribed as far as they go and listed at the end. It exits with code 1 if any file failed.
+Each file becomes `<name>_transcript.txt`. You can stop and run the command again. It skips non-empty transcripts and retries empty ones, including recordings where it found no speech.
+
+If a folder has both `intro.mp4` and `intro.mp3`, a first run with `--ext mp4,mp3` writes `intro_transcript.txt` and `intro.mp3_transcript.txt`. Further clashes get a number. Very long names are shortened and given a short identifying code.
+
+Where the filesystem supports extended attributes, new transcripts remember the original filename even if you change `--ext`. For older transcripts or copies without those attributes, keep the same file types and order when resuming so matching names stay paired correctly.
+
+The script lists partially decoded recordings at the end. A file with no readable audio samples fails. The command exits with code 1 if a file fails or a folder cannot be read. If the disk fills up, free some space and run the same command again.
 
 Long recordings are worked on in 10-minute pieces, so memory use stays around 1 GB however long they are.
 

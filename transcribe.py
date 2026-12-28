@@ -12,6 +12,8 @@ Examples:
     transcribe.py lectures --ext mp4,mp3,m4a --model base   # base = multilingual
 """
 import argparse
+import errno
+import hashlib
 import os
 import subprocess
 import sys
@@ -19,6 +21,7 @@ import tempfile
 
 RATE = 16000  # samples a second, what Whisper listens to
 PIECE = 600   # seconds of sound to work on at a time
+SOURCE = "user.transcribe.source"  # original filename, where extended attributes are available
 
 
 def is_inside(path, folder):
@@ -26,30 +29,77 @@ def is_inside(path, folder):
     return os.path.commonpath([path, folder]) == folder
 
 
-def find_tasks(input_folder, output_folder, exts):
+def transcript_name(name):
+    """Keep the suffix and distinguish long names even if only the last letters differ."""
+    suffix = "_transcript.txt"
+    if len(os.fsencode(name + suffix)) > 255:
+        suffix = "-" + hashlib.sha256(os.fsencode(name)).hexdigest()[:12] + suffix
+        while len(os.fsencode(name + suffix)) > 255:
+            name = name[:-1]
+    return name + suffix
+
+
+def transcript_paths(folder, media):
+    """Keep previous assignments, then give new files names in extension order."""
+    names, used = {}, set()
+    # An interrupted run may have saved only the second type, leaving the plain
+    # name free. Reserve all tagged outputs before assigning any new names.
+    if hasattr(os, "getxattr") and os.path.isdir(folder):
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith("_transcript.txt"):
+                continue
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                source = os.fsdecode(os.getxattr(path, SOURCE))
+            except OSError:  # older transcript or filesystem without extended attributes
+                continue
+            names[source] = path
+            used.add(path)
+
+    for filename in media:
+        if filename in names:
+            continue
+        path = os.path.join(folder, transcript_name(os.path.splitext(filename)[0]))
+        number = 1
+        while path in used:
+            name = filename if number == 1 else f"{filename}.{number}"
+            path = os.path.join(folder, transcript_name(name))
+            number += 1
+        names[filename] = path
+        used.add(path)
+    return names
+
+
+def find_tasks(input_folder, output_folder, exts, onerror=None):
     """Return (tasks, skipped). Each task is (media_path, display_path, output_text_path).
 
     exts is in order of importance: of two files with the same name, the first type gets the plain transcript name.
     """
     tasks, skipped = [], 0
     apart = not is_inside(input_folder, output_folder)  # else the transcripts go between or above the videos
-    for root, dirs, files in os.walk(input_folder):
-        if apart and is_inside(root, output_folder):  # don't scan the transcripts folder itself
-            dirs[:] = []
-            continue
+    for root, dirs, files in os.walk(input_folder, onerror=onerror):
+        if apart:  # prune before os.walk tries to read the transcripts folder
+            dirs[:] = [d for d in dirs if not is_inside(os.path.join(root, d), output_folder)]
         dirs.sort()
         rel_dir = os.path.relpath(root, input_folder)
+        folder = os.path.normpath(os.path.join(output_folder, rel_dir))
         kind = lambda f: os.path.splitext(f)[1].lower().lstrip(".")
         media = sorted(f for f in files if kind(f) in exts)
-        names = {}  # file -> name of its transcript
-        for filename in sorted(media, key=lambda f: exts.index(kind(f))):
-            name = os.path.splitext(filename)[0]
-            names[filename] = filename if name in names.values() else name
+        if not media:
+            continue
+        try:
+            names = transcript_paths(folder, sorted(media, key=lambda f: exts.index(kind(f))))
+        except OSError as e:
+            if onerror is None:
+                raise
+            onerror(e)
+            continue
         for filename in media:
-            name = names[filename]
-            out = os.path.normpath(os.path.join(output_folder, rel_dir, f"{name}_transcript.txt"))
+            out = names[filename]
             display = os.path.normpath(os.path.join(rel_dir, filename))
-            if os.path.exists(out) and os.path.getsize(out) > 0:
+            if os.path.isfile(out) and os.path.getsize(out) > 0:
                 print(f"⏭️  Skipping (already transcribed): {display}")
                 skipped += 1
                 continue
@@ -75,7 +125,8 @@ def pieces(path, problems):
     What ffmpeg says about a file it could read only in part (a download that stopped halfway) goes into problems.
     """
     import numpy as np
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "-"]
+    # A leading "name:" in a relative path looks like a protocol to ffmpeg.
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", os.path.join(".", path), "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "-"]
     with tempfile.TemporaryFile() as errors:
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors)
@@ -117,22 +168,31 @@ def transcribe(model, path, problems):
             if live:
                 print(f"\r  {int(done + s.end) // 60} min done", end="", flush=True)
         done += len(audio) / RATE
+    if not done:
+        raise RuntimeError("this file has no audio samples")
     if live:
         print("\r" + " " * 20 + "\r", end="")
     return " ".join(t for t in text if t)
 
 
-def save(path, text):
+def save(path, text, source=None):
     """All or nothing: half a transcript would be skipped as done in the next run."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    part = path + ".part"
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    part = tempfile.NamedTemporaryFile("w", dir=folder, encoding="utf-8", delete=False)
     try:
-        with open(part, "w", encoding="utf-8") as f:
+        with part as f:
             f.write(text)
-        os.replace(part, path)
+            if source and hasattr(os, "setxattr"):
+                try:
+                    os.setxattr(f.fileno(), SOURCE, os.fsencode(source))
+                except OSError as e:
+                    if e.errno not in (errno.ENOTSUP, errno.EPERM, errno.EACCES):
+                        raise
+        os.replace(part.name, path)
     except BaseException:
-        if os.path.exists(part):
-            os.remove(part)
+        if os.path.exists(part.name):
+            os.remove(part.name)
         raise
 
 
@@ -152,8 +212,13 @@ def main(argv=None):
     output = args.output or os.path.join(args.input, "Transcripts")
     exts = list(dict.fromkeys(e.strip().lower().lstrip(".") for e in args.ext.split(",") if e.strip()))
 
-    tasks, skipped = find_tasks(args.input, output, exts)
+    scan_errors = []
+    tasks, skipped = find_tasks(args.input, output, exts, onerror=scan_errors.append)
+    for error in scan_errors:
+        print(f"Could not read folder: {error}")
     if not tasks:
+        if scan_errors:
+            return 1
         print(f"\nNothing to do. {skipped} file(s) already transcribed, no new files found.")
         return 0
 
@@ -170,7 +235,7 @@ def main(argv=None):
         try:
             problems = []
             text = transcribe(model, media, problems)
-            save(out, text)
+            save(out, text, os.path.basename(media))
             print(f"  ✅ Saved to: {out}" + ("" if text else "  (no speech found)"))
             if problems:
                 incomplete.append((display, out))
@@ -185,7 +250,7 @@ def main(argv=None):
         print("\n⚠️  These files are damaged or incomplete. Get them again, delete the transcript and run this once more:")
         for display, out in incomplete:
             print(f"  {display}  ->  {out}")
-    return 1 if failed else 0
+    return 1 if failed or scan_errors else 0
 
 
 if __name__ == "__main__":

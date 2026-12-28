@@ -1,6 +1,7 @@
 """Smoke tests for transcribe: finding work and skipping done files, with a fake Whisper model
 (the real one is never loaded). Run:  python3 -m unittest discover -s tests"""
 import contextlib
+import errno
 import importlib.util
 import io
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -145,6 +147,190 @@ class PieceTests(unittest.TestCase):
         Path(path).write_bytes(data[:len(data) // 2])
         self.assertTrue(list(tr.pieces(path, problems)))        # what is there can be used
         self.assertEqual(len(problems), 1)
+
+
+@unittest.skipUnless(HAVE_AUDIO, 'needs numpy and ffmpeg')
+class BatchTests(unittest.TestCase):
+    """Real short recordings and ffmpeg. The stand-in reports each recording's peak."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.out = self.root / 'Transcripts'
+        self.seen = []
+
+    def sound(self, name, peak=1000):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), 'wb') as f:
+            f.setparams((1, 2, tr.RATE, 0, 'NONE', 'NONE'))
+            f.writeframes((peak.to_bytes(2, 'little') + b'\0\0') * 800)
+        return path
+
+    def flac(self, name, peak):
+        src = self.sound('source.wav', peak)
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(src), str(self.root / name)], check=True)
+        src.unlink()
+
+    def transcribe(self, audio, **options):
+        peak = int(audio.max() * 32768)
+        self.seen.append(peak)
+        return ([types.SimpleNamespace(text=str(peak), end=0.1)] if peak else []), None
+
+    def batch(self, exts='wav', folder=None):
+        import numpy  # load once before patch.dict restores sys.modules
+        fake = types.SimpleNamespace(WhisperModel=lambda *args, **options: self)
+        out = io.StringIO()
+        self.seen.clear()
+        with mock.patch.dict(sys.modules, {'faster_whisper': fake}), contextlib.redirect_stdout(out):
+            code = tr.main([str(folder or self.root), '--ext', exts])
+        return code, out.getvalue()
+
+    def interrupt_save(self, name, exts='wav'):
+        replace = os.replace
+
+        def interrupt(src, dst):
+            if Path(dst).name == name:
+                raise KeyboardInterrupt
+            replace(src, dst)
+
+        with mock.patch.object(os, 'replace', interrupt), self.assertRaises(KeyboardInterrupt):
+            self.batch(exts)
+
+    def require_xattrs(self):
+        try:
+            os.setxattr(self.root, 'user.test', b'test')
+        except (AttributeError, OSError):
+            self.skipTest('needs extended attributes')
+
+    def test_relative_folder_with_colon(self):
+        self.sound("day:1/-It's #2 (日本語) %.WAV")
+        with contextlib.chdir(self.root):
+            code, log = self.batch(folder='day:1')
+        self.assertEqual(code, 0, log)
+        self.assertEqual((self.root / "day:1/Transcripts/-It's #2 (日本語) %_transcript.txt").read_text(), '1000')
+
+    def test_dotted_names_do_not_overwrite_each_other(self):
+        self.sound('a.wav', 100)
+        self.sound('a.flac.wav', 200)
+        self.flac('a.flac', 300)
+        (self.root / 'notes.txt').write_text('ignore')
+        code, log = self.batch('wav,flac')
+        self.assertEqual(code, 0, log)
+        self.assertEqual(sorted(p.read_text() for p in self.out.glob('*_transcript.txt')), ['100', '200', '300'])
+        self.assertEqual((self.out / 'a_transcript.txt').read_text(), '100')
+        self.assertEqual(self.batch('wav,flac')[0], 0)
+        self.assertFalse(self.seen)
+
+    def test_changing_extensions_does_not_skip_a_different_recording(self):
+        self.require_xattrs()
+        self.sound('intro.wav', 100)
+        self.flac('intro.flac', 200)
+        self.assertEqual(self.batch()[0], 0)
+        self.assertEqual(self.batch('flac,wav')[0], 0)
+        self.assertEqual(self.seen, [200])
+        self.assertEqual((self.out / 'intro_transcript.txt').read_text(), '100')
+        self.assertEqual((self.out / 'intro.flac_transcript.txt').read_text(), '200')
+        self.assertEqual(self.batch('flac')[0], 0)
+        self.assertFalse(self.seen)
+
+    def test_resume_with_reversed_extensions_after_only_the_second_type_saved(self):
+        self.require_xattrs()
+        self.sound('a.wav', 100)
+        self.flac('a.flac', 200)
+        self.interrupt_save('a_transcript.txt', 'wav,flac')
+        self.assertEqual((self.out / 'a.flac_transcript.txt').read_text(), '200')
+        self.assertEqual(self.batch('flac,wav')[0], 0)
+        self.assertEqual(self.seen, [100])
+        self.assertEqual((self.out / 'a_transcript.txt').read_text(), '100')
+
+    def test_same_order_resumes_without_extended_attributes(self):
+        self.sound('intro.wav', 100)
+        self.flac('intro.flac', 200)
+        unsupported = OSError(errno.ENOTSUP, 'Operation not supported')
+        with mock.patch.object(os, 'setxattr', side_effect=unsupported, create=True):
+            self.assertEqual(self.batch('wav,flac')[0], 0)
+            self.assertEqual(self.batch('wav,flac')[0], 0)
+        self.assertFalse(self.seen)
+        self.assertEqual((self.out / 'intro_transcript.txt').read_text(), '100')
+        self.assertEqual((self.out / 'intro.flac_transcript.txt').read_text(), '200')
+
+    def test_long_names(self):
+        for i, length in enumerate((239, 249, 249)):
+            self.sound('x' * length + str(i) + '.wav', 100 + i)
+        code, log = self.batch()
+        self.assertEqual(code, 0, log)
+        self.assertEqual(sorted(p.read_text() for p in self.out.glob('*_transcript.txt')), ['100', '101', '102'])
+        self.assertTrue((self.out / ('x' * 239 + '0_transcript.txt')).is_file())
+        self.assertEqual(self.batch()[0], 0)
+        self.assertFalse(self.seen)
+
+    def test_output_directory_is_not_a_finished_transcript(self):
+        self.sound('a.wav')
+        blocked = self.out / 'a_transcript.txt'
+        blocked.mkdir(parents=True)
+        code, log = self.batch()
+        self.assertEqual(code, 1, log)
+        self.assertIn('a.wav', log)
+        self.assertTrue(blocked.is_dir())
+
+    def test_unreadable_folder_is_reported(self):
+        self.sound('ok.wav')
+        blocked = self.sound('blocked/a.wav').parent
+        blocked.chmod(0)
+        self.addCleanup(blocked.chmod, 0o700)
+        if os.access(blocked, os.R_OK):
+            self.skipTest('can read directories without permission')
+        code, log = self.batch()
+        self.assertEqual(code, 1, log)
+        self.assertIn('blocked', log)
+        self.assertTrue((self.out / 'ok_transcript.txt').is_file())
+
+    def test_missing_samples_are_different_from_silence(self):
+        self.sound('silent.wav', 0)
+        path = self.sound('truncated.wav')
+        path.write_bytes(path.read_bytes()[:44])  # WAV header only
+        (self.root / 'broken.wav').write_bytes(b'junk')
+        code, log = self.batch()
+        self.assertEqual(code, 1, log)
+        self.assertIn('1 transcribed, 2 failed', log)
+        self.assertEqual((self.out / 'silent_transcript.txt').read_text(), '')
+        self.assertFalse((self.out / 'truncated_transcript.txt').exists())
+        self.assertFalse((self.out / 'broken_transcript.txt').exists())
+
+    def test_save_does_not_follow_an_existing_part_symlink(self):
+        src = self.sound('a.wav')
+        original = src.read_bytes()
+        self.out.mkdir()
+        part = self.out / 'a_transcript.txt.part'
+        part.symlink_to(src)
+        code, log = self.batch()
+        self.assertEqual(code, 0, log)
+        self.assertEqual(src.read_bytes(), original)
+        self.assertTrue(part.is_symlink())
+        self.assertEqual((self.out / 'a_transcript.txt').read_text(), '1000')
+
+    def test_interruption_then_full_disk_then_resume(self):
+        self.sound('a.wav', 100)
+        self.sound('b.wav', 200)
+        self.sound('c.wav', 300)
+        self.interrupt_save('b_transcript.txt')
+        first = self.out / 'a_transcript.txt'
+        self.assertEqual(list(self.out.iterdir()), [first])
+        draft = self.out / 'b_transcript.txt.part'
+        draft.write_text('keep me')
+        full = OSError(errno.ENOSPC, 'No space left on device')
+        with mock.patch.object(os, 'replace', side_effect=full):
+            code, log = self.batch()
+        self.assertEqual(code, 1, log)
+        self.assertIn('No space left', log)
+        self.assertCountEqual(self.out.iterdir(), [first, draft])
+        self.assertEqual(draft.read_text(), 'keep me')
+        self.assertEqual(self.batch()[0], 0)
+        self.assertEqual(self.seen, [200, 300])
+        self.assertEqual(first.read_text(), '100')
+        self.assertEqual((self.out / 'b_transcript.txt').read_text(), '200')
+        self.assertEqual((self.out / 'c_transcript.txt').read_text(), '300')
 
 
 class MainTests(Base):
